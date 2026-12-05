@@ -28,6 +28,9 @@ class RouteTable:
     def set(self, prefix: ipaddress.IPv4Network, endpoint: str) -> None:
         self._routes[prefix] = endpoint
 
+    def remove(self, prefix: ipaddress.IPv4Network) -> bool:
+        return self._routes.pop(prefix, None) is not None
+
     def endpoint_of(self, prefix: ipaddress.IPv4Network) -> str | None:
         return self._routes.get(prefix)
 

@@ -8,7 +8,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from .manager import DrillError, DrillManager
-from .models import EndpointName, ProbeRequest, RouteChange, TrialStart
+from .models import EndpointName, LeaseRequest, ProbeRequest, RouteChange, TrialStart
 
 manager = DrillManager()
 
@@ -22,11 +22,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="单网关改路由演练台",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "内置 IPv4 路由表与两个可暂扣/放行回包的本地 UDP 回显端（echo-a/echo-b）。"
         "每次只能试改一个已有前缀并设确认时限；探测按最长前缀匹配实发 UDP，"
-        "时限内凭经试改路由发出的探测回包确认，到期未确认自动撤回。"
+        "时限内凭经试改路由发出的探测回包确认，到期未确认自动撤回。\n\n"
+        "新机柜接入子网领用：从正式表中已有的地址池路由按 CIDR 找空闲整块划拨，"
+        "避开已有更具体路由与未归还子网（即使下一跳相同）；领用记录与路由同时生效，"
+        "并发领用不会分到相交子网。划拨规则由 strategy 显式选择：best_fit（默认，"
+        "最小可容纳空闲整块、块内取最低地址，为大子网留空）或 lowest（直接取最低地址）。"
     ),
     lifespan=lifespan,
 )
@@ -57,6 +61,36 @@ async def get_routes():
 async def change_route(body: RouteChange):
     change = manager.commit_route(body.prefix, body.endpoint)
     return {"committed": change, "trial": manager.current_trial_view()}
+
+
+# ---- 子网领用 ----
+@app.post("/leases", status_code=201, tags=["leases"],
+          summary="从正式路由地址池领用一个更具体的空闲子网，返回子网与归还编号")
+async def create_lease(body: LeaseRequest):
+    lease = await manager.lease_subnet(
+        body.pool, body.prefixlen, body.endpoint, body.strategy)
+    return {
+        "lease": manager.lease_view(lease),
+        "rule": (
+            "best_fit=能容纳申请的最小空闲整块内取最低地址（默认，为大子网留空）；"
+            "lowest=全部候选中取网络地址最低者。占用=池内更具体路由+未归还子网+"
+            "在途试改前缀，下一跳相同也不豁免"
+        ),
+    }
+
+
+@app.get("/leases", tags=["leases"], summary="领用记录（含已归还，按编号倒序）")
+async def list_leases():
+    manager.refresh()
+    return {"leases": manager.list_leases_view()}
+
+
+@app.post("/leases/{lease_id}/return", tags=["leases"],
+          summary="凭归还编号归还子网并撤下对应路由（重复/迟到归还不撤新领路由）")
+async def return_lease(lease_id: str):
+    lease = await manager.return_lease(lease_id)
+    return {"lease": manager.lease_view(lease),
+            "committed": [r.__dict__ for r in manager.committed.routes()]}
 
 
 # ---- 试改 ----
